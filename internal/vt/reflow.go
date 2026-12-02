@@ -14,9 +14,11 @@ type place struct {
 // bottom of the screen. The rows that no longer fit go first from the blanks
 // at the bottom, then into the history from the top, as they would scroll
 // off, while the room left at the top is filled with rows taken back from the
-// history, joined to their lines again. The cursor, if the main screen is
-// shown, and the saved cursor stay on the same characters. It returns whether
-// the cursor then waits to wrap.
+// history, joined to their lines again. What goes into the history and comes
+// back from it is followed until the program draws the screen anew (see
+// resized). The cursor, if the main screen is shown, and the saved cursor
+// stay on the same characters. It returns whether the cursor then waits to
+// wrap.
 func (t *Terminal) reflowMain(cols, rows int) bool {
 	s := &t.screens[0]
 	var places []place
@@ -49,11 +51,12 @@ func (t *Terminal) reflowMain(cols, rows int) bool {
 		if full || taken >= 2*rows+len(s.lines) {
 			break
 		}
-		l, ok := t.history.pop()
+		hl, ok := t.history.pop()
 		if !ok {
 			break
 		}
-		src = append([]line{l}, src...)
+		t.resized.tookBack(hl, t.history.pushed)
+		src = append([]line{hl.line()}, src...)
 		taken++
 		floor = min(floor, t.history.pushed)
 	}
@@ -77,6 +80,7 @@ func (t *Terminal) reflowMain(cols, rows int) bool {
 		for y := range n {
 			t.history.push(&out[y])
 		}
+		t.resized.pushedBack()
 		out = out[n:]
 		for i := range at {
 			at[i].y -= n

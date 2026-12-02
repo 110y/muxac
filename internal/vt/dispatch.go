@@ -200,7 +200,7 @@ func (t *Terminal) csiPlain(final byte) {
 		t.deleteCells(p.arg(0, 1))
 	case 'S': // SU
 		n := min(p.arg(0, 1), t.bottom-t.top+1)
-		t.saveLines(t.top, t.top+n)
+		t.saveScrolledOff(n)
 		t.scrollUp(t.top, t.bottom, n)
 	case 'T': // SD; with more parameters, mouse highlight tracking
 		if len(p.args()) > 1 {
@@ -365,6 +365,10 @@ func (t *Terminal) setPrivateMode(m int, set bool) bool {
 		t.modes.bracketedPaste = set
 	case 2026:
 		t.modes.syncOutput = set
+		if !set && t.resized.redrawing {
+			// The program has drawn the screen anew.
+			t.settleResize()
+		}
 	default:
 		return false
 	}

@@ -13,6 +13,7 @@ func (t *Terminal) print(r rune) {
 }
 
 func (t *Terminal) printRune(r rune) {
+	t.drawing()
 	if r >= 0x80 && t.extendPrevious(r) {
 		return
 	}
@@ -153,7 +154,7 @@ func (t *Terminal) linefeed() {
 	t.pendingWrap = false
 	switch {
 	case t.y == t.bottom:
-		t.saveLines(t.top, t.top+1)
+		t.saveScrolledOff(1)
 		t.scrollUp(t.top, t.bottom, 1)
 	case t.y < t.rows-1:
 		t.y++
@@ -358,18 +359,31 @@ func (t *Terminal) eraseInLine(mode int) {
 		l.clear(0, t.cols, t.pen.bg)
 		l.wrapped = false
 	}
+	// The newest row of the history no longer goes on on the first line of
+	// the screen once that line is erased from its start.
+	if t.y == 0 && (mode == 1 || mode == 2 || mode == 0 && t.x == 0) {
+		t.unwrapAbove(0)
+	}
 }
 
 // eraseInDisplay erases part of the screen: from the cursor to its end (0),
 // from its start to the cursor (1), or all of it (2), or the history (3).
-// Erasing the main screen first keeps what it shows in the history, as tmux
-// does.
+// What the screen showed does not go into the history, as it does not go
+// into the scrollback of the terminals that show the session, such as
+// Neovim's: a program that draws its screen anew after erasing it, as Claude
+// Code does when its size changes, would have it there twice otherwise, once
+// a terminal gets the history. Erasing the whole screen after a resize starts
+// drawing it anew (see resized).
 func (t *Terminal) eraseInDisplay(mode int) {
 	lines := t.screen().lines
 	switch mode {
 	case 3:
 		t.history.clear()
+		t.resized = resized{}
 	case 0:
+		if t.x == 0 && t.y == 0 {
+			t.erasingScreen()
+		}
 		t.eraseInLine(0)
 		for y := t.y + 1; y < t.rows; y++ {
 			lines[y].clear(0, t.cols, t.pen.bg)
@@ -381,13 +395,15 @@ func (t *Terminal) eraseInDisplay(mode int) {
 			lines[y].clear(0, t.cols, t.pen.bg)
 			lines[y].wrapped = false
 		}
+		t.unwrapAbove(0)
 	case 2:
+		t.erasingScreen()
 		t.pendingWrap = false
-		t.saveLines(0, lastUsedRow(t.screen())+1)
 		for y := range lines {
 			lines[y].clear(0, t.cols, t.pen.bg)
 			lines[y].wrapped = false
 		}
+		t.unwrapAbove(0)
 	}
 }
 
@@ -402,17 +418,17 @@ func (t *Terminal) insertLines(n int) {
 }
 
 // deleteLines deletes n lines at the cursor line, within the scrolling
-// region. Deleting the first line of the main screen, which no row of the
-// history scrolled off for, the newest row of the history no longer goes on
-// on it either.
+// region. Lines deleted at the top of the screen scroll off into the history,
+// as they do into the scrollback of the terminals that show the session,
+// such as Neovim's.
 func (t *Terminal) deleteLines(n int) {
 	if t.y < t.top || t.y > t.bottom {
 		return
 	}
-	t.scrollUp(t.y, t.bottom, n)
 	if t.y == 0 {
-		t.unwrapAbove(0)
+		t.saveScrolledOff(min(n, t.bottom+1))
 	}
+	t.scrollUp(t.y, t.bottom, n)
 	t.carriageReturn()
 }
 
@@ -465,6 +481,10 @@ func (t *Terminal) restoreCursor() {
 // switchScreen shows the alternate screen if alt is set and the main screen
 // otherwise.
 func (t *Terminal) switchScreen(alt bool) {
+	if alt && !t.alt {
+		// The program no longer draws on the main screen.
+		t.settleResize()
+	}
 	t.alt = alt
 	t.pendingWrap = false
 }

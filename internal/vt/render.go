@@ -83,6 +83,60 @@ func (t *Terminal) CatchUp(dst []byte, mark Mark) []byte {
 	return t.appendState(b, false)
 }
 
+// View returns dst with the bytes appended that show what t shows on a
+// terminal of cols columns and rows rows, which has another size than t, as
+// tmux shows a window on a smaller terminal: as many rows of the screen shown
+// as fit there, up to the last one in use or the cursor's, and as many of
+// their columns, from the left, the rest of the terminal's screen blank. They
+// are drawn over the terminal's screen, which neither wraps nor scrolls them,
+// leaving its scrollback as it was.
+func (t *Terminal) View(dst []byte, cols, rows int) []byte {
+	// A terminal whose size is not known shows nothing.
+	if cols < 1 || rows < 1 {
+		return dst
+	}
+	b := append(dst, "\x1b[?2026h\x1b[?25l"...)
+	b = append(b, resetDrawing...)
+	b = append(b, "\x1b[r\x1b[?6l\x1b[4l\x1b[?7l"...)
+	lines := t.screen().lines
+	shown := min(rows, len(lines))
+	first := max(0, max(t.y, lastUsedRow(t.screen()))+1-shown)
+	var pen style
+	for y := range shown {
+		l := &lines[first+y]
+		b = appendCUP(b, y, 0)
+		end, bg := trailingBlank(l)
+		if end >= cols {
+			// The row is cut at the right edge, without the wide character
+			// whose right half would not fit there.
+			end, bg = cols, 0
+			if l.cells[end-1].width == 2 {
+				end--
+			}
+		}
+		b, pen = appendText(b, l, pen, end)
+		if end < cols {
+			b, pen = appendErase(b, pen, bg)
+		}
+	}
+	b = append(b, "\x1b[0m"...)
+	if shown < rows {
+		b = appendCUP(b, shown, 0)
+		b = append(b, "\x1b[J"...)
+	}
+	if t.modes.autowrap {
+		b = append(b, "\x1b[?7h"...)
+	}
+	// The cursor shows where the program left it, if that is in the view.
+	if y := t.y - first; y >= 0 && t.x < cols {
+		b = appendCUP(b, y, t.x)
+		if !t.modes.cursorHidden {
+			b = append(b, "\x1b[?25h"...)
+		}
+	}
+	return append(b, "\x1b[?2026l"...)
+}
+
 // appendLines draws the lines of the main screen from the cursor on, as the
 // history goes on with them: a row that wrapped goes on on the next one,
 // which the terminal, as wide as the screen, then wraps the same way, keeping

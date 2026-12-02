@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/110y/muxac/internal/pty"
+	"github.com/110y/muxac/internal/vt"
 )
 
 // The test binary also plays the server of the sessions the tests create,
@@ -121,7 +123,8 @@ func program(name string) (code int) {
 		}
 	case "query":
 		// Asks its terminal for the cursor position and the background
-		// color, fenced by DA1, shows the answers, and waits to be killed.
+		// color, fenced by DA1, shows the answers, and waits for its
+		// terminal to hang up, as it does when the session is killed.
 		if _, err := os.Stdout.WriteString("abc\x1b[6n\x1b]11;?\x07\x1b[c"); err != nil {
 			return 104
 		}
@@ -137,9 +140,68 @@ func program(name string) (code int) {
 		if _, err := fmt.Fprintf(os.Stdout, "\r\nanswers:%q\r\n", in); err != nil {
 			return 106
 		}
-		select {}
+		// It waits for its terminal to hang up rather than in select {},
+		// where the runtime would end it as deadlocked when cgo is not
+		// linked in, as on macOS.
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGHUP)
+		defer stop()
+		<-ctx.Done()
+		return 0
+	case "redraw":
+		return redraw()
 	}
 	return 107
+}
+
+// redraw plays a program that prints 40 tagged lines and a prompt between
+// rules, and draws them anew in a synchronized update whenever its size
+// changes, as Claude Code does: it takes the rows of its last frame but the
+// last as many as the shorter of the two heights to be in the scrollback,
+// but no more than to leave the last height-1 rows of its new frame on the
+// screen. Its prompt tells the size it drew for.
+func redraw() int {
+	size := func() (int, int) {
+		cols, rows, err := term.GetSize(int(os.Stdout.Fd()))
+		if err != nil {
+			return defaultCols, defaultRows
+		}
+		return cols, rows
+	}
+	layout := func(cols, rows int) []string {
+		var frame []string
+		for i := 1; i <= 40; i++ {
+			frame = append(frame, fmt.Sprintf("<%d> line %d </%d>", i, i, i))
+		}
+		rule := strings.Repeat("─", cols)
+		return append(frame, rule, fmt.Sprintf("> %dx%d", cols, rows), rule)
+	}
+	draw := func(frame []string) bool {
+		_, err := os.Stdout.WriteString(strings.Join(frame, "\r\n") + "\x1b[A\r\x1b[2C")
+		return err == nil
+	}
+	cols, rows := size()
+	frame := layout(cols, rows)
+	if !draw(frame) {
+		return 109
+	}
+	for {
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGWINCH)
+		// A size that changed before the signal was caught is drawn for too.
+		if c, r := size(); c == cols && r == rows {
+			<-ctx.Done()
+		}
+		stop()
+		newCols, newRows := size()
+		next := layout(newCols, newRows)
+		from := max(min(len(frame)-min(rows, newRows), len(next)-newRows+1), 0)
+		if _, err := os.Stdout.WriteString("\x1b[?2026h\x1b[2J\x1b[H"); err != nil || !draw(next[from:]) {
+			return 110
+		}
+		if _, err := os.Stdout.WriteString("\x1b[?2026l"); err != nil {
+			return 110
+		}
+		frame, cols, rows = next, newCols, newRows
+	}
 }
 
 // watch plays the watch of the test server. For a session whose environment
@@ -613,13 +675,19 @@ func TestAttach(t *testing.T) {
 	ft := newFakeTerminal(t, 400, 20)
 	creator := *c
 	creator.Stdin, creator.Stdout = ft.tty, ft.tty
-	dir, command := t.TempDir(), programCommand(t, "echo")
+	// The session's directory goes through a symbolic link.
+	dir := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(t.TempDir(), dir); err != nil {
+		t.Fatal(err)
+	}
+	command := programCommand(t, "echo")
 	result := make(chan error, 1)
 	go func() {
 		result <- creator.NewSession(ctx, name, dir, []string{"MUXAC_TEST_VAR=set"}, command)
 	}()
 	ft.waitOutput(t, "ready")
-	// The command runs in the session's directory, with the variables added.
+	// The command runs in the session's directory, by the name the session
+	// was given, with the variables added.
 	ft.waitOutput(t, "env:set\r\nwd:"+dir+"\r\n")
 	ft.input(t, "x")
 	ft.waitOutput(t, `in:"x"`)
@@ -925,12 +993,14 @@ func TestSessionFollowsTheTerminalUsedLast(t *testing.T) {
 
 	a := attachFake(t, c, name, 80, 20)
 	waitRows(20, "the session to take the size of the terminal that attached")
+	// Another terminal attaching, as the hidden one of a preview does, shows
+	// the session until it is used.
 	b := attachFake(t, c, name, 100, 30)
-	waitRows(30, "the session to take the size of the terminal that attached last")
-	// A terminal typed into is used, although its size did not change, while
-	// another one stays attached, as the hidden one of a preview does.
-	a.input(t, "x")
-	waitRows(20, "the session to take the size of the terminal typed into")
+	b.waitOutput(t, "\x1b[?2026l")
+	time.Sleep(300 * time.Millisecond)
+	if got := rows(); got != 20 {
+		t.Errorf("the session has %d rows once another terminal attached, want 20", got)
+	}
 	// A terminal that loses the focus is not being used, one that gets it is.
 	b.input(t, focusOutReport)
 	time.Sleep(300 * time.Millisecond)
@@ -939,6 +1009,19 @@ func TestSessionFollowsTheTerminalUsedLast(t *testing.T) {
 	}
 	b.input(t, "\x1b[I")
 	waitRows(30, "the session to take the size of the terminal that got the focus")
+	// A terminal typed into is used, although its size did not change.
+	a.input(t, "x")
+	waitRows(20, "the session to take the size of the terminal typed into")
+}
+
+// waitSessionRows waits for the session to have rows rows.
+func waitSessionRows(t *testing.T, c *Client, name string, rows int) {
+	t.Helper()
+
+	eventually(t, fmt.Sprintf("the session to have %d rows", rows), func() bool {
+		text, err := c.captureScreen(t.Context(), name)
+		return err == nil && strings.Count(text, "\n") == rows
+	})
 }
 
 func TestRelayTellsTheResizeSinceAttaching(t *testing.T) {
@@ -1009,20 +1092,25 @@ func TestTerminalOfAnotherSizeIsCaughtUp(t *testing.T) {
 	a.waitOutput(t, "ready")
 	b := attachFake(t, c, name, 100, 30)
 	b.waitOutput(t, "ready")
-	// The terminal of a no longer has the size of the session: it would not
-	// show the output right, and gets none.
+	// The terminal of a no longer has the size of the session once b is used:
+	// it would not show the output right, and gets views of the session
+	// drawn for its size instead, which never move to another line.
 	before := len(a.output())
 	for i := range 40 {
 		s := strconv.Itoa(i)
 		b.input(t, s)
 		b.waitOutput(t, `in:"`+s+`"`)
 	}
-	if got := len(a.output()); got != before {
-		t.Errorf("the terminal of another size got %d bytes of output", got-before)
+	if got := a.output()[before:]; strings.Contains(got, "\n") {
+		t.Errorf("the terminal of another size got the output: %q", got)
 	}
-	// Used again, it is caught up: the lines it missed come first.
+	// Used again, it is caught up: the lines it missed, gone from the screen
+	// meanwhile, come first.
+	before = len(a.output())
 	a.input(t, "x")
-	a.waitOutput(t, `in:"0"`)
+	eventually(t, "the lines missed on the terminal used again", func() bool {
+		return strings.Contains(a.output()[before:], `in:"0"`)
+	})
 	a.waitOutput(t, `in:"x"`)
 }
 
@@ -1042,10 +1130,12 @@ func TestTerminalShowsLinesWholeAfterANarrowerOne(t *testing.T) {
 	a := attachFake(t, c, name, 120, 20)
 	a.input(t, "\r")
 	a.waitOutput(t, long)
-	// A narrower terminal is used meanwhile, as the preview of a picker is,
-	// cutting the line on the screen of the session.
+	// A narrower terminal is used meanwhile, cutting the line on the screen
+	// of the session.
 	b := attachFake(t, c, name, 80, 10)
+	b.input(t, "\x1b[I")
 	b.waitOutput(t, strings.Repeat("x", 80))
+	waitSessionRows(t, c, name, 10)
 	before := len(a.output())
 	// Used again, the terminal shows the line whole.
 	a.input(t, "z")
@@ -1130,5 +1220,376 @@ func TestSessionKeepsNoInheritedFiles(t *testing.T) {
 	})
 	if !strings.HasPrefix(text, "not inherited\n") {
 		t.Errorf("the command of the session has descriptor %d open: screen = %q", fd, text)
+	}
+}
+
+// rawClient is a client attached to a session over the protocol itself, which
+// tells the sizes it is given.
+type rawClient struct {
+	conn net.Conn
+
+	mu  sync.Mutex
+	out []byte
+	err error
+}
+
+// attachRaw attaches a raw client of cols columns and rows rows to the
+// session.
+func attachRaw(t *testing.T, c *Client, name string, cols, rows int) *rawClient {
+	t.Helper()
+
+	conn, err := c.dial(t.Context(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeJSON(conn, msgRequest, request{Version: protocolVersion, Op: opAttach, Size: winsize{Cols: cols, Rows: rows}}); err != nil {
+		t.Fatal(err)
+	}
+	rc := &rawClient{conn: conn}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			typ, payload, err := readFrame(conn)
+			rc.mu.Lock()
+			if err != nil {
+				rc.err = err
+				rc.mu.Unlock()
+				return
+			}
+			if typ == msgOutput {
+				rc.out = append(rc.out, payload...)
+			}
+			rc.mu.Unlock()
+		}
+	}()
+	t.Cleanup(func() {
+		if err := conn.Close(); err != nil {
+			t.Error(err)
+		}
+		<-done
+	})
+	return rc
+}
+
+// output returns the output rc got, failing if reading it failed.
+func (rc *rawClient) output(t *testing.T) string {
+	t.Helper()
+
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+
+	if rc.err != nil {
+		t.Fatalf("read from the session: %v", rc.err)
+	}
+	return string(rc.out)
+}
+
+// resize tells the session that the terminal of rc got the size of cols
+// columns and rows rows.
+func (rc *rawClient) resize(t *testing.T, cols, rows int) {
+	t.Helper()
+
+	if err := writeFrame(rc.conn, msgResize, encodeSize(winsize{Cols: cols, Rows: rows})); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// use tells the session that the terminal of rc got the focus, which makes it
+// the one used last.
+func (rc *rawClient) use(t *testing.T) {
+	t.Helper()
+
+	if err := writeFrame(rc.conn, msgInput, []byte("\x1b[I")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// caughtUpAfter waits for the terminal of rc to be caught up after offset,
+// and returns what it got from offset on.
+func (rc *rawClient) caughtUpAfter(t *testing.T, offset int) string {
+	t.Helper()
+
+	// Catching up leaves the alternate screen first, as a view never does.
+	var got string
+	eventually(t, "the terminal to be caught up", func() bool {
+		got = rc.output(t)[offset:]
+		i := strings.Index(got, "\x1b[?1049l")
+		return i >= 0 && strings.Contains(got[i:], "\x1b[?2026l")
+	})
+	return got
+}
+
+// detach detaches rc from the session.
+func (rc *rawClient) detach(t *testing.T) {
+	t.Helper()
+
+	if err := writeFrame(rc.conn, msgDetach, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// waitOutputAfter waits for the output from offset on to have s.
+func (rc *rawClient) waitOutputAfter(t *testing.T, offset int, s string) {
+	t.Helper()
+
+	eventually(t, fmt.Sprintf("%q in the output", s), func() bool {
+		return strings.Contains(rc.output(t)[offset:], s)
+	})
+}
+
+// waitGone waits for the session to have let rc go, closing the connection,
+// as it does once rc detaches.
+func (rc *rawClient) waitGone(t *testing.T) {
+	t.Helper()
+
+	eventually(t, "the session to let the terminal go", func() bool {
+		rc.mu.Lock()
+		defer rc.mu.Unlock()
+		return rc.err != nil
+	})
+}
+
+// assertEachLineOnce checks that a terminal of cols columns and rows rows
+// that got output shows each of the 40 lines of the redraw program once, in
+// its scrollback or on its screen.
+func assertEachLineOnce(t *testing.T, output string, cols, rows int) {
+	t.Helper()
+
+	// The terminal plays one that does not check what programs draw anew, as
+	// Neovim's: the vt.Terminal only does in synchronized updates, which
+	// change when a terminal shows what it got, not what it shows.
+	output = strings.NewReplacer("\x1b[?2026h", "", "\x1b[?2026l", "").Replace(output)
+	shown := vt.New(vt.Options{Cols: cols, Rows: rows, HistoryLimit: 1000})
+	shown.Feed(nil, []byte(output))
+	// Drawn on another terminal, what it shows comes out whole, but for the
+	// control sequences and characters.
+	controls, err := regexp.Compile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1bP[^\x1b]*\x1b\\|\x1b[ -/]*[0-~]|[\x00-\x1f]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := controls.ReplaceAllString(string(shown.Attach(nil, 0, 0)), "")
+	for i := 1; i <= 40; i++ {
+		for _, tag := range []string{fmt.Sprintf("<%d>", i), fmt.Sprintf("</%d>", i)} {
+			if n := strings.Count(text, tag); n != 1 {
+				t.Errorf("%s is there %d times, want once: %q", tag, n, text)
+			}
+		}
+	}
+}
+
+func TestTerminalOpeningASessionAfterAPreviewShowsEveryLineOnce(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	c := newTestClient(t)
+	name := sessionName(t)
+	killOnCleanup(t, c, name)
+	if err := c.newDetachedSession(ctx, name, nil, programCommand(t, "redraw")); err != nil {
+		t.Fatalf("newDetachedSession: %v", err)
+	}
+
+	// The preview of a picker is the only terminal on the session: the
+	// program draws the session anew for its size.
+	preview := attachRaw(t, c, name, 40, 10)
+	preview.waitOutputAfter(t, 0, "> 40x10")
+	preview.detach(t)
+	preview.waitGone(t)
+	// The session is then opened in the window of the agent: the program
+	// draws it anew for that size after the terminal got the history.
+	agent := attachRaw(t, c, name, 80, 22)
+	agent.waitOutputAfter(t, 0, "> 80x22")
+	time.Sleep(300 * time.Millisecond)
+	assertEachLineOnce(t, agent.output(t), 80, 22)
+}
+
+func TestTerminalUsedAgainAfterAPreviewShowsEveryLineOnce(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	c := newTestClient(t)
+	name := sessionName(t)
+	killOnCleanup(t, c, name)
+	if err := c.newDetachedSession(ctx, name, nil, programCommand(t, "redraw")); err != nil {
+		t.Fatalf("newDetachedSession: %v", err)
+	}
+
+	agent := attachRaw(t, c, name, 80, 22)
+	agent.waitOutputAfter(t, 0, "> 80x22")
+	// A preview opens, which makes the window of the agent shorter, and is
+	// used while the window of the agent stays attached.
+	preview := attachRaw(t, c, name, 40, 10)
+	time.Sleep(replayRace)
+	before := len(agent.output(t))
+	agent.resize(t, 80, 9)
+	agent.waitOutputAfter(t, before, "> 80x9")
+	before = len(preview.output(t))
+	preview.use(t)
+	preview.waitOutputAfter(t, before, "> 40x10")
+	// The preview closes, and the window of the agent gets its height back:
+	// it is caught up, and the program draws the session anew for its size.
+	preview.detach(t)
+	preview.waitGone(t)
+	before = len(agent.output(t))
+	agent.resize(t, 80, 22)
+	agent.waitOutputAfter(t, before, "> 80x22")
+	time.Sleep(300 * time.Millisecond)
+	assertEachLineOnce(t, agent.output(t), 80, 22)
+}
+
+// scrollbackReplaced is what a terminal gets when its scrollback is replaced
+// with the history.
+const scrollbackReplaced = "\x1b[3J"
+
+func TestTerminalResizedMeanwhileGetsTheHistoryWhole(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	c := newTestClient(t)
+	name := sessionName(t)
+	killOnCleanup(t, c, name)
+	if err := c.newDetachedSession(ctx, name, nil, "seq 1 40; exec sleep 60"); err != nil {
+		t.Fatalf("newDetachedSession: %v", err)
+	}
+
+	a := attachRaw(t, c, name, 80, 20)
+	a.waitOutputAfter(t, 0, "40")
+	time.Sleep(replayRace)
+	// Another terminal is used: the one of a no longer gets the output.
+	b := attachRaw(t, c, name, 80, 10)
+	b.waitOutputAfter(t, 0, "40")
+	b.use(t)
+	waitSessionRows(t, c, name, 10)
+	// Meanwhile, the terminal of a is resized, rewrapping its lines its own
+	// way. Used again, it gets the history whole, not from where it stopped.
+	before := len(a.output(t))
+	a.resize(t, 90, 18)
+	a.use(t)
+	a.waitOutputAfter(t, before, scrollbackReplaced)
+}
+
+func TestTerminalResizedLaterKeepsItsScrollback(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	c := newTestClient(t)
+	name := sessionName(t)
+	killOnCleanup(t, c, name)
+	if err := c.newDetachedSession(ctx, name, nil, "seq 1 40; exec sleep 60"); err != nil {
+		t.Fatalf("newDetachedSession: %v", err)
+	}
+
+	// Resized well after it attached, the terminal rewraps the lines its own
+	// way, keeping its scrollback, which may have more than the history.
+	a := attachRaw(t, c, name, 80, 20)
+	a.waitOutputAfter(t, 0, "40")
+	time.Sleep(replayRace + 200*time.Millisecond)
+	before := len(a.output(t))
+	a.resize(t, 90, 20)
+	time.Sleep(300 * time.Millisecond)
+	if got := a.output(t)[before:]; got != "" {
+		t.Errorf("the terminal resized later got %q", got)
+	}
+}
+
+func TestTerminalResizedWhileUsedIsCaughtUpFromItsMark(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	c := newTestClient(t)
+	name := sessionName(t)
+	killOnCleanup(t, c, name)
+	if err := c.newDetachedSession(ctx, name, nil, "seq 1 40; exec sleep 60"); err != nil {
+		t.Fatalf("newDetachedSession: %v", err)
+	}
+
+	a := attachRaw(t, c, name, 80, 20)
+	a.waitOutputAfter(t, 0, "40")
+	time.Sleep(replayRace)
+	// The terminal resized while used rewraps the lines its own way, as the
+	// session does.
+	a.resize(t, 90, 18)
+	waitSessionRows(t, c, name, 18)
+	// Another terminal is used, then goes away: caught up, the terminal of a
+	// keeps its scrollback, getting what it missed after it.
+	b := attachRaw(t, c, name, 90, 10)
+	b.waitOutputAfter(t, 0, "40")
+	b.use(t)
+	waitSessionRows(t, c, name, 10)
+	before := len(a.output(t))
+	b.detach(t)
+	if got := a.caughtUpAfter(t, before); strings.Contains(got, scrollbackReplaced) {
+		t.Errorf("the terminal caught up got its scrollback replaced: %q", got)
+	}
+}
+
+func TestTerminalAttachingShowsTheSessionUntilUsed(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	c := newTestClient(t)
+	name := sessionName(t)
+	killOnCleanup(t, c, name)
+	// The program prints the lines it reads.
+	if err := c.newDetachedSession(ctx, name, nil, programCommand(t, "echo")); err != nil {
+		t.Fatalf("newDetachedSession: %v", err)
+	}
+
+	a := attachRaw(t, c, name, 80, 20)
+	a.waitOutputAfter(t, 0, "ready")
+	// A smaller terminal attaches, as the hidden one of the preview of a
+	// picker does: the session keeps the size of the terminal in use, which
+	// the program goes on drawing for.
+	b := attachRaw(t, c, name, 40, 10)
+	b.waitOutputAfter(t, 0, "ready")
+	// Nor does it once resized, as long as it is not used.
+	time.Sleep(replayRace)
+	b.resize(t, 40, 12)
+	time.Sleep(300 * time.Millisecond)
+	waitSessionRows(t, c, name, 20)
+	// The smaller terminal shows the session as views of it, drawn for its
+	// size as the session changes.
+	before := len(b.output(t))
+	if err := writeFrame(a.conn, msgInput, []byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	a.waitOutputAfter(t, 0, `in:"hello"`)
+	b.waitOutputAfter(t, before, `in:"hello"`)
+	if got := b.output(t)[before:]; strings.Contains(got, "\n") {
+		t.Errorf("the smaller terminal got the output: %q", got)
+	}
+	// Used, the smaller terminal is caught up, and the session takes its size.
+	before = len(b.output(t))
+	b.use(t)
+	b.caughtUpAfter(t, before)
+	waitSessionRows(t, c, name, 12)
+}
+
+func TestTerminalResizedRightAfterItWasDrawnIsDrawnAgain(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	c := newTestClient(t)
+	name := sessionName(t)
+	killOnCleanup(t, c, name)
+	if err := c.newDetachedSession(ctx, name, nil, "seq 1 40; exec sleep 60"); err != nil {
+		t.Fatalf("newDetachedSession: %v", err)
+	}
+
+	// The terminal is resized right after it attached, as when the window of
+	// an editor showing it is split: the session, drawn there for the size it
+	// told, is drawn again.
+	a := attachRaw(t, c, name, 80, 20)
+	a.waitOutputAfter(t, 0, "40")
+	before := len(a.output(t))
+	a.resize(t, 90, 20)
+	a.waitOutputAfter(t, before, scrollbackReplaced)
+	// Resized again, the terminal rewraps the lines its own way, as long as
+	// nothing else was drawn there in between.
+	before = len(a.output(t))
+	a.resize(t, 100, 20)
+	time.Sleep(300 * time.Millisecond)
+	if got := a.output(t)[before:]; got != "" {
+		t.Errorf("the terminal resized while used got %q", got)
 	}
 }

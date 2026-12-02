@@ -18,9 +18,10 @@ type history struct {
 	// limit, and clears the times the history was cleared, which tell what
 	// came after a Mark.
 	pushed, clears int
-	// rewinds counts the times the screen took rows back, and floors holds
-	// what pushed went down to the last times, which tell whether the screen
-	// took back rows from before a Mark.
+	// rewinds counts the times rows of the history changed other than by
+	// pushing new ones, the screen taking them back or a program drawing them
+	// again, and floors holds after which row they changed the last times,
+	// which tell whether rows from before a Mark changed.
 	rewinds int
 	floors  [16]int
 }
@@ -101,20 +102,98 @@ func (hl historyLine) line() line {
 	return l
 }
 
-// pop takes the newest row out of the history, as a line (see
-// historyLine.line).
-func (h *history) pop() (line, bool) {
+// pop takes the newest row out of the history.
+func (h *history) pop() (historyLine, bool) {
 	if len(h.lines) == 0 {
-		return line{}, false
+		return historyLine{}, false
 	}
+	h.unring()
+	hl := h.lines[len(h.lines)-1]
+	h.lines = h.lines[:len(h.lines)-1]
+	h.pushed--
+	return hl, true
+}
+
+// The rows of the history are told apart by how many rows it had pushed when
+// they went into it, from the oldest kept, pushed-len(lines)+1, to the newest,
+// pushed.
+
+// textsBefore returns the texts of the rows up to the end-th row pushed (see
+// redrawText), oldest first, from as far back as they are, together, as long
+// as size bytes of their keys (see textKey), and after which row they start.
+func (h *history) textsBefore(end, size int) (int, []string) {
+	base := h.pushed - len(h.lines)
+	from := clamp(end, base, h.pushed)
+	var texts []string
+	for got := 0; from > base && got <= size; from-- {
+		l := h.lines[(h.start+from-1-base)%len(h.lines)].line()
+		text := redrawText(&l)
+		texts = append(texts, text)
+		// A rule the row starts with may go on from the row before it.
+		got += max(len(textKey(text))-1, 0)
+	}
+	slices.Reverse(texts)
+	return from, texts
+}
+
+// cut cuts the text of the row after the n-th row pushed after its first
+// bytes bytes (see historyLine.cut).
+func (h *history) cut(n, bytes int) {
+	base := h.pushed - len(h.lines)
+	if n < base || n >= h.pushed {
+		return
+	}
+	hl := &h.lines[(h.start+n-base)%len(h.lines)]
+	*hl = hl.cut(bytes)
+	h.rewound(n)
+}
+
+// remove takes the rows after the from-th row pushed up to the to-th out of
+// the history, which a program drew again (see resized).
+func (h *history) remove(from, to int) {
+	base := h.pushed - len(h.lines)
+	from, to = max(from, base), min(to, h.pushed)
+	if from >= to {
+		return
+	}
+	h.unring()
+	h.lines = slices.Delete(h.lines, from-base, to-base)
+	h.pushed -= to - from
+	floor := from
+	if i := from - base - 1; i >= 0 && h.lines[i].wrapped {
+		// The row before no longer goes on on the next one.
+		l := h.lines[i].line()
+		l.unwrap()
+		h.lines[i] = newHistoryLine(&l)
+		floor--
+	}
+	h.rewound(floor)
+}
+
+// insert puts rows back into the history after the at-th row pushed, which
+// came back from it on a resize and that a program did not draw again (see
+// resized). The oldest rows go out if it is then too long.
+func (h *history) insert(at int, rows []historyLine) {
+	if len(rows) == 0 || h.limit <= 0 {
+		return
+	}
+	base := h.pushed - len(h.lines)
+	at = clamp(at, base, h.pushed)
+	h.unring()
+	h.lines = slices.Insert(h.lines, at-base, rows...)
+	h.pushed += len(rows)
+	h.rewound(at)
+	if extra := len(h.lines) - h.limit; extra > 0 {
+		h.lines = slices.Delete(h.lines, 0, extra)
+	}
+}
+
+// unring puts the rows of the history in order in lines, oldest first.
+func (h *history) unring() {
 	if h.start != 0 {
 		h.lines = slices.Concat(h.lines[h.start:], h.lines[:h.start])
 		h.start = 0
 	}
-	hl := h.lines[len(h.lines)-1]
-	h.lines = h.lines[:len(h.lines)-1]
-	h.pushed--
-	return hl.line(), true
 }
 
 // continuedBy reports whether the line of the newest row goes on on next, the
@@ -143,8 +222,8 @@ func (h *history) unwrap() {
 	*hl = newHistoryLine(&l)
 }
 
-// rewound records that the screen took rows back, pushed going down to
-// floor.
+// rewound records that the rows after the floor-th row pushed changed: rows
+// went out of the end of the history, or out of it or into it there.
 func (h *history) rewound(floor int) {
 	h.floors[h.rewinds%len(h.floors)] = floor
 	h.rewinds++
@@ -162,6 +241,28 @@ type Mark struct {
 	pushed, clears, rewinds int
 }
 
+// Lost is the Mark of a terminal whose scrollback does not have the history
+// as it went at any Mark, such as one that rewrapped its own lines as it was
+// resized: CatchUp replaces its scrollback with the history.
+var Lost = Mark{clears: -1}
+
+// Changed reports whether the rows of the history changed since mark other
+// than by new rows going into it, after the rows it had then or among them: a
+// terminal that got the history as far as mark, and the output since, then
+// does not show it as the history has it.
+func (t *Terminal) Changed(mark Mark) bool {
+	h := &t.history
+	if mark.clears != h.clears || h.rewinds-mark.rewinds > len(h.floors) {
+		return true
+	}
+	for r := mark.rewinds; r < h.rewinds; r++ {
+		if h.floors[r%len(h.floors)] <= mark.pushed {
+			return true
+		}
+	}
+	return false
+}
+
 // Mark returns how far the history goes now.
 func (t *Terminal) Mark() Mark {
 	return Mark{pushed: t.history.pushed, clears: t.history.clears, rewinds: t.history.rewinds}
@@ -169,7 +270,7 @@ func (t *Terminal) Mark() Mark {
 
 // kept reports whether the history still has every row it had at mark,
 // with only rows that came after appended: it was neither cleared since, nor
-// did the screen take back rows from before mark.
+// did its rows change before mark.
 func (h *history) kept(mark Mark) bool {
 	if mark.clears != h.clears || h.rewinds-mark.rewinds > len(h.floors) {
 		return false
@@ -260,6 +361,18 @@ func (h *history) lastLineFits(mark Mark, cols int) bool {
 	return true
 }
 
+// saveScrolledOff keeps in the history the n lines that are about to scroll
+// off the top of the scrolling region, if the region starts at the top of
+// the screen, as the terminals that show the session, such as Neovim's,
+// which gets the history, keep them in their scrollback: not lines scrolled
+// off a region below the top, nor the whole region scrolled at once, which
+// they erase instead.
+func (t *Terminal) saveScrolledOff(n int) {
+	if t.top == 0 && n < t.bottom-t.top+1 {
+		t.saveLines(0, n)
+	}
+}
+
 // saveLines keeps the lines [from, to) of the main screen in the history, if
 // it is the screen shown.
 func (t *Terminal) saveLines(from, to int) {
@@ -267,6 +380,9 @@ func (t *Terminal) saveLines(from, to int) {
 		return
 	}
 	lines := t.screens[0].lines
+	if from < to {
+		t.scrolledOff(lines[from:to])
+	}
 	for y := from; y < to; y++ {
 		t.history.push(&lines[y])
 	}

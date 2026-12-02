@@ -670,12 +670,17 @@ func TestHistory(t *testing.T) {
 		{name: "limit", limit: 2, input: "1\r\n2\r\n3\r\n4\r\n5\r\n6", want: []string{"2", "3"}},
 		{name: "no history", limit: 0, input: "1\r\n2\r\n3\r\n4", want: nil},
 		{name: "styles are kept", limit: 10, input: "\x1b[31mred\x1b[0m\r\n2\r\n3\r\n4", want: []string{"red"}},
-		{name: "scrolling up a region", limit: 10, input: "1\r\n2\r\n3\x1b[2;3r\x1b[3;1H\nx", want: []string{"2"}},
+		{name: "scrolling up a region at the top", limit: 10, input: "1\r\n2\r\n3\x1b[1;2r\x1b[2;1H\nx", want: []string{"1"}},
+		{name: "scrolling up a region below the top keeps none", limit: 10, input: "1\r\n2\r\n3\x1b[2;3r\x1b[3;1H\nx", want: nil},
 		{name: "scroll up", limit: 10, input: "1\r\n2\x1b[2S", want: []string{"1", "2"}},
-		{name: "clearing the screen keeps it", limit: 10, input: "1\r\n2\x1b[2J", want: []string{"1", "2"}},
+		{name: "scroll up in a region below the top keeps none", limit: 10, input: "1\r\n2\r\n3\x1b[2;3r\x1b[S", want: nil},
+		{name: "scroll up by the whole region keeps none", limit: 10, input: "1\r\n2\r\n3\x1b[3S", want: nil},
+		{name: "deleting every line from the top row keeps none", limit: 10, input: "1\r\n2\r\n3\x1b[H\x1b[3M", want: nil},
+		{name: "clearing the screen keeps none", limit: 10, input: "1\r\n2\x1b[2J", want: nil},
 		{name: "erasing the history", limit: 10, input: "1\r\n2\r\n3\r\n4\x1b[3J", want: nil},
 		{name: "the alternate screen keeps none", limit: 10, input: "\x1b[?1049h1\r\n2\r\n3\r\n4\x1b[2J", want: nil},
-		{name: "deleting lines keeps none", limit: 10, input: "1\r\n2\x1b[H\x1b[2M", want: nil},
+		{name: "deleting lines on the top row keeps them", limit: 10, input: "1\r\n2\x1b[H\x1b[2M", want: []string{"1", "2"}},
+		{name: "deleting lines below the top row keeps none", limit: 10, input: "1\r\n2\r\n3\x1b[2;1H\x1b[M", want: nil},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1162,22 +1167,39 @@ func TestLineNoLongerGoingOn(t *testing.T) {
 			otherWidth: 30,
 		},
 		{
-			// The first row of the screen deleted, which the newest row of
-			// the history went on on.
+			// The first row of the screen deleted, which goes into the
+			// history right after the row of its line there.
 			name:       "first row deleted",
 			cols:       20,
 			input:      "first\r\n" + strings.Repeat("x", 25) + "\r\nline3\r\nline4\r\nline5\r\nline6\r\nline7\x1b[H\x1b[M",
-			wantLines:  []string{"first", strings.Repeat("x", 20), "line3", "line4", "line5", "line6", "line7"},
+			wantLines:  []string{"first", strings.Repeat("x", 25), "line3", "line4", "line5", "line6", "line7"},
 			otherWidth: 30,
 		},
 		{
-			// The blanks that end a row of the history are no longer part of
-			// its line.
-			name:       "first row deleted after blanks",
+			// A row inserted at the top of the screen, which the newest row
+			// of the history no longer goes on on: the blanks that end that
+			// row are no longer part of its line.
+			name:       "row inserted at the top after blanks",
 			cols:       20,
-			input:      "abc" + strings.Repeat(" ", 17) + "def\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\x1b[H\x1b[M",
-			wantLines:  []string{"abc", "l2", "l3", "l4", "l5", "l6"},
+			input:      "abc" + strings.Repeat(" ", 17) + "def\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\x1b[H\x1b[Lnew",
+			wantLines:  []string{"abc", "new", "def", "l2", "l3", "l4", "l5"},
 			otherWidth: 10,
+		},
+		{
+			// The screen cleared, which the newest row of the history went on
+			// on, and drawn anew.
+			name:       "screen cleared",
+			cols:       20,
+			input:      "first\r\n" + strings.Repeat("x", 25) + "\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\x1b[2J\x1b[Hzz",
+			wantLines:  []string{"first", strings.Repeat("x", 20), "zz"},
+			otherWidth: 30,
+		},
+		{
+			name:       "first row erased",
+			cols:       20,
+			input:      "first\r\n" + strings.Repeat("x", 25) + "\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\x1b[H\x1b[2Kzz",
+			wantLines:  []string{"first", strings.Repeat("x", 20), "zz", "l3", "l4", "l5", "l6", "l7"},
+			otherWidth: 30,
 		},
 		{
 			name:       "row inserted at the top",
@@ -1502,6 +1524,637 @@ func TestResizeKeepsTheRowsOfALineEndingInBlanks(t *testing.T) {
 			}
 			if tt.y != 3 {
 				t.Errorf("cursor row = %d, want 3", tt.y)
+			}
+		})
+	}
+}
+
+func TestRepaintAfterResizeKeepsEveryLineOnce(t *testing.T) {
+	t.Parallel()
+
+	// A program that, as Claude Code does when its size changes, erases the
+	// screen and draws the end of what it printed again, above its prompt.
+	const total = 50
+	line := func(i int) string { return "line " + strconv.Itoa(i) }
+	repaint := func(rows int) string {
+		var sb strings.Builder
+		sb.WriteString("\x1b[2J\x1b[H")
+		for i := total - rows + 2; i <= total; i++ {
+			sb.WriteString(line(i))
+			sb.WriteString("\r\n")
+		}
+		return sb.String() + "$ "
+	}
+	var printed strings.Builder
+	for i := 1; i <= total; i++ {
+		printed.WriteString(line(i))
+		printed.WriteString("\r\n")
+	}
+	printed.WriteString("$ ")
+
+	session := New(Options{Cols: 40, Rows: 20, HistoryLimit: 1000})
+	agent := New(Options{Cols: 40, Rows: 20, HistoryLimit: 1000})
+	agent.Feed(nil, session.Feed(nil, []byte(printed.String())))
+	// A smaller preview of the session is used: the terminal of the agent no
+	// longer gets the output, and the program draws for the preview.
+	mark := session.Mark()
+	session.Resize(40, 8)
+	session.Feed(nil, []byte(repaint(8)))
+	// The terminal of the agent is used again, and caught up, and the program
+	// draws for it again.
+	session.Resize(40, 20)
+	agent.Feed(nil, session.CatchUp(nil, mark))
+	agent.Feed(nil, session.Feed(nil, []byte(repaint(20))))
+
+	// Every line is there once, in the scrollback or on the screen.
+	var got []string
+	for _, l := range logicalLines(agent) {
+		if strings.HasPrefix(l, "line ") {
+			got = append(got, l)
+		}
+	}
+	var want []string
+	for i := 1; i <= total; i++ {
+		want = append(want, line(i))
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("lines = %q, want %q", got, want)
+	}
+}
+
+func TestRowsDrawnAgainAfterResize(t *testing.T) {
+	t.Parallel()
+
+	// frame draws the list items from the item from to the tenth, then a
+	// prompt between rules as wide as the screen, with the cursor on the
+	// prompt, as Claude Code does.
+	frame := func(cols, from int) string {
+		var sb strings.Builder
+		for i := from; i <= 10; i++ {
+			sb.WriteString("- item ")
+			sb.WriteString(strconv.Itoa(i))
+			sb.WriteString("\r\n")
+		}
+		rule := strings.Repeat("─", cols)
+		sb.WriteString(rule)
+		sb.WriteString("\r\n> \r\n")
+		sb.WriteString(rule)
+		sb.WriteString("\x1b[A\r\x1b[2C")
+		return sb.String()
+	}
+	synchronized := func(s string) string {
+		return "\x1b[?2026h" + s + "\x1b[?2026l"
+	}
+	items := func(from, to int) []string {
+		var lines []string
+		for i := from; i <= to; i++ {
+			lines = append(lines, "- item "+strconv.Itoa(i))
+		}
+		return lines
+	}
+
+	tests := []struct {
+		name       string
+		cols, rows int
+		// redraw is what the program draws once the screen has the new size.
+		redraw string
+		// want are the items the history and the screen show, in order.
+		want []string
+	}{
+		{
+			// The rules take one more row each: the items 8 and 9 go into the
+			// history, and the program, which takes them to be still on the
+			// screen, draws them again.
+			name:   "narrower, drawn anew",
+			cols:   58,
+			rows:   6,
+			redraw: synchronized("\x1b[2J\x1b[H" + frame(58, 8)),
+			want:   items(1, 10),
+		},
+		{
+			name:   "narrower, drawn anew after erasing before the update",
+			cols:   58,
+			rows:   6,
+			redraw: "\x1b[2J" + synchronized("\x1b[H"+frame(58, 8)),
+			want:   items(1, 10),
+		},
+		{
+			name:   "narrower, drawn anew outside a synchronized update",
+			cols:   58,
+			rows:   6,
+			redraw: "\x1b[2J\x1b[H" + frame(58, 8),
+			want:   slices.Concat(items(1, 9), items(8, 10)),
+		},
+		{
+			name:   "narrower, drawn anew with other rows",
+			cols:   58,
+			rows:   6,
+			redraw: synchronized("\x1b[2J\x1b[H- other\r\n" + frame(58, 11)),
+			want:   items(1, 9),
+		},
+		{
+			name:   "narrower, not drawn anew",
+			cols:   58,
+			rows:   6,
+			redraw: "\r\x1b[K> ",
+			want:   items(1, 10),
+		},
+		{
+			// The items 8 and 9 go into the history, where the program takes
+			// them to be: it draws the screen from the item 10.
+			name:   "shorter",
+			cols:   80,
+			rows:   4,
+			redraw: synchronized("\x1b[2J\x1b[H" + frame(80, 10)),
+			want:   items(1, 10),
+		},
+		{
+			// The items 8 to 10 and the first row of the upper rule go into the
+			// history, but the program takes only the items 8 and 9 to be
+			// there, as the screen has two rows fewer.
+			name:   "narrower and shorter",
+			cols:   58,
+			rows:   4,
+			redraw: synchronized("\x1b[2J\x1b[H" + frame(58, 10)),
+			want:   items(1, 10),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			session := New(Options{Cols: 80, Rows: 6, HistoryLimit: 1000})
+			session.Feed(nil, []byte(frame(80, 1)))
+			mark := session.Mark()
+			session.Resize(tc.cols, tc.rows)
+			session.Feed(nil, []byte(tc.redraw))
+			// A terminal that attaches then gets the history and the screen.
+			attached := New(Options{Cols: tc.cols, Rows: tc.rows, HistoryLimit: 1000})
+			attached.Feed(nil, session.Attach(nil, 0, 0))
+
+			for _, term := range []struct {
+				name string
+				t    *Terminal
+			}{{"session", session}, {"attached terminal", attached}} {
+				var got []string
+				for _, l := range logicalLines(term.t) {
+					if strings.HasPrefix(l, "- ") && l != "- other" {
+						got = append(got, l)
+					}
+				}
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("%s: items = %q, want %q", term.name, got, tc.want)
+				}
+			}
+			// A terminal that stopped showing the session before the resize
+			// still gets only the rows that came after.
+			if !session.history.kept(mark) {
+				t.Error("the history did not keep the rows it had before the resize")
+			}
+		})
+	}
+}
+
+func TestRowsDrawnAgainAfterResizeWrappedElsewhere(t *testing.T) {
+	t.Parallel()
+
+	// A sentence that the program wraps between words, while a narrower
+	// screen rewraps it within one.
+	const sentence = "the gateway class is now installed and its controller reported it as accepted"
+	box := func(cols int) string {
+		rule := strings.Repeat("─", cols)
+		return rule + "\r\n> \r\n" + rule + "\x1b[A\r\x1b[2C"
+	}
+	session := New(Options{Cols: 80, Rows: 6, HistoryLimit: 1000})
+	session.Feed(nil, []byte("- item 1\r\n- item 2\r\n"+sentence+"\r\n- item 3\r\n- item 4\r\n"+box(80)))
+	session.Resize(58, 6)
+	// The program draws the screen anew from the sentence, which takes one
+	// more row than the screen has: its first row goes into the history.
+	session.Feed(nil, []byte("\x1b[?2026h\x1b[2J\x1b[H"+
+		"the gateway class is now installed and its controller\r\nreported it as accepted\r\n"+
+		"- item 3\r\n- item 4\r\n"+box(58)+"\x1b[?2026l"))
+
+	lines := logicalLines(session)
+	text := strings.Join(lines, " ")
+	for _, s := range []string{"item 1", "item 2", "gateway", "accepted", "item 3", "item 4"} {
+		if n := strings.Count(text, s); n != 1 {
+			t.Errorf("%q is there %d times, want once: %q", s, n, lines)
+		}
+	}
+}
+
+func TestRowsTakenBackOnResize(t *testing.T) {
+	t.Parallel()
+
+	// frame draws the list items from the item from to the tenth, then a
+	// prompt between rules, with the cursor on the prompt.
+	frame := func(from int) string {
+		var sb strings.Builder
+		for i := from; i <= 10; i++ {
+			sb.WriteString("- item ")
+			sb.WriteString(strconv.Itoa(i))
+			sb.WriteString("\r\n")
+		}
+		rule := strings.Repeat("─", 80)
+		sb.WriteString(rule)
+		sb.WriteString("\r\n> \r\n")
+		sb.WriteString(rule)
+		sb.WriteString("\x1b[A\r\x1b[2C")
+		return sb.String()
+	}
+
+	synchronized := func(s string) string {
+		return "\x1b[?2026h\x1b[2J\x1b[H" + s + "\x1b[?2026l"
+	}
+	items := func(from, to int) []string {
+		var lines []string
+		for i := from; i <= to; i++ {
+			lines = append(lines, "- item "+strconv.Itoa(i))
+		}
+		return lines
+	}
+
+	// The screen gets two rows taller: the items 8 and 9 come back from the
+	// history. The program then draws the screen anew, from the item it takes
+	// to be the first one still there.
+	tests := []struct {
+		name   string
+		redraw string
+		want   []string
+	}{
+		{name: "both drawn again", redraw: synchronized(frame(8)), want: items(1, 10)},
+		{name: "the first not drawn again", redraw: synchronized(frame(9)), want: items(1, 10)},
+		{name: "neither drawn again", redraw: synchronized(frame(10)), want: items(1, 10)},
+		{name: "drawn again from a row still in the history", redraw: synchronized(frame(7)), want: items(1, 10)},
+		{name: "neither drawn again outside a synchronized update", redraw: "\x1b[2J\x1b[H" + frame(10), want: items(1, 10)},
+		// They stay in the history, where they were before the resize.
+		{name: "other rows drawn", redraw: synchronized("- other\r\n" + frame(11)), want: items(1, 9)},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			session := New(Options{Cols: 80, Rows: 4, HistoryLimit: 1000})
+			session.Feed(nil, []byte(frame(1)))
+			session.Resize(80, 6)
+			session.Feed(nil, []byte(tc.redraw))
+			attached := New(Options{Cols: 80, Rows: 6, HistoryLimit: 1000})
+			attached.Feed(nil, session.Attach(nil, 0, 0))
+
+			want := tc.want
+			for _, term := range []struct {
+				name string
+				t    *Terminal
+			}{{"session", session}, {"attached terminal", attached}} {
+				var got []string
+				for _, l := range logicalLines(term.t) {
+					if strings.HasPrefix(l, "- item ") {
+						got = append(got, l)
+					}
+				}
+				if !slices.Equal(got, want) {
+					t.Errorf("%s: items = %q, want %q", term.name, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestRowsTakenBackOnResizeDrawnFromWithinOne(t *testing.T) {
+	t.Parallel()
+
+	const long = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu"
+	rule := strings.Repeat("─", 80)
+	box := rule + "\r\n> \r\n" + rule + "\x1b[A\r\x1b[2C"
+	var lines strings.Builder
+	for i := 1; i <= 7; i++ {
+		lines.WriteString("- item ")
+		lines.WriteString(strconv.Itoa(i))
+		lines.WriteString("\r\n")
+	}
+	session := New(Options{Cols: 80, Rows: 4, HistoryLimit: 1000})
+	session.Feed(nil, []byte(lines.String()+long+"\r\n- item 9\r\n- item 10\r\n"+box))
+	// The screen gets two rows taller: the long line and the item 9 come back
+	// from the history. The program, which wraps the long line in two,
+	// takes its first half to be in the history, and draws the screen anew
+	// from its second half.
+	session.Resize(80, 6)
+	session.Feed(nil, []byte("\x1b[?2026h\x1b[2J\x1b[Hiota kappa lambda mu\r\n- item 9\r\n- item 10\r\n"+box+"\x1b[?2026l"))
+
+	text := strings.Join(logicalLines(session), " ")
+	for _, s := range []string{"item 1 ", "item 7", "alpha", "theta", "iota", "mu", "item 9", "item 10"} {
+		if n := strings.Count(text, s); n != 1 {
+			t.Errorf("%q is there %d times, want once: %q", s, n, logicalLines(session))
+		}
+	}
+}
+
+func TestRowsAfterResizingBack(t *testing.T) {
+	t.Parallel()
+
+	// Lines that take two rows at 40 columns, which the program wraps between
+	// words.
+	line := func(i int) string {
+		return "- line " + strconv.Itoa(i) + " with enough words to wrap once here"
+	}
+	wrapped := func(i int) string {
+		return "- line " + strconv.Itoa(i) + " with enough words to wrap once\r\nhere"
+	}
+	box := func(cols int) string {
+		rule := strings.Repeat("─", cols)
+		return rule + "\r\n> \r\n" + rule + "\x1b[A\r\x1b[2C"
+	}
+	synchronized := func(s string) string {
+		return "\x1b[?2026h\x1b[2J\x1b[H" + s + "\x1b[?2026l"
+	}
+	var lines strings.Builder
+	for i := 1; i <= 10; i++ {
+		lines.WriteString(line(i))
+		lines.WriteString("\r\n")
+	}
+	session := New(Options{Cols: 80, Rows: 6, HistoryLimit: 1000})
+	session.Feed(nil, []byte(lines.String()+box(80)))
+	// A smaller terminal is used: the program takes the screen to show its
+	// last four rows, and draws them anew from the line 10, which takes one
+	// row more than the screen has.
+	session.Resize(40, 4)
+	session.Feed(nil, []byte(synchronized(wrapped(10)+"\r\n"+box(40))))
+	// The first terminal is used again: rows come back from the history, and
+	// the program draws the screen anew from the line 10 again.
+	session.Resize(80, 6)
+	session.Feed(nil, []byte(synchronized(line(10)+"\r\n"+box(80))))
+
+	lines.Reset()
+	for _, l := range logicalLines(session) {
+		lines.WriteString(l)
+		lines.WriteString(" ")
+	}
+	for i := 1; i <= 10; i++ {
+		if n := strings.Count(lines.String(), "- line "+strconv.Itoa(i)+" with"); n != 1 {
+			t.Errorf("line %d is there %d times, want once: %q", i, n, logicalLines(session))
+		}
+	}
+}
+
+func TestRowsDrawnAgainWhileScrolling(t *testing.T) {
+	t.Parallel()
+
+	// Lines that take two rows once the screen is 30 columns wide, which the
+	// program wraps between words.
+	line := func(i int) string {
+		return "- item " + strconv.Itoa(i) + " with some words that wrap"
+	}
+	wrapped := func(i int) string {
+		return "- item " + strconv.Itoa(i) + " with some words that\r\nwrap"
+	}
+	box := func(cols int) string {
+		rule := strings.Repeat("─", cols)
+		return rule + "\r\n> \r\n" + rule + "\x1b[A\r\x1b[2C"
+	}
+	var lines strings.Builder
+	for i := 1; i <= 8; i++ {
+		lines.WriteString(line(i))
+		lines.WriteString("\r\n")
+	}
+	session := New(Options{Cols: 80, Rows: 6, HistoryLimit: 1000})
+	session.Feed(nil, []byte(lines.String()+box(80)))
+	// The screen gets narrower, which more than doubles its rows: the items
+	// 6 to 8 go into the history, and the program draws the screen anew from
+	// the item 6, scrolling its first rows into the history.
+	session.Resize(30, 6)
+	lines.Reset()
+	lines.WriteString("\x1b[?2026h\x1b[2J\x1b[H")
+	for i := 6; i <= 8; i++ {
+		lines.WriteString(wrapped(i))
+		lines.WriteString("\r\n")
+	}
+	lines.WriteString(box(30))
+	lines.WriteString("\x1b[?2026l")
+	session.Feed(nil, []byte(lines.String()))
+
+	lines.Reset()
+	for _, l := range logicalLines(session) {
+		lines.WriteString(l)
+		lines.WriteString(" ")
+	}
+	for i := 1; i <= 8; i++ {
+		if n := strings.Count(lines.String(), "- item "+strconv.Itoa(i)+" with"); n != 1 {
+			t.Errorf("item %d is there %d times, want once: %q", i, n, logicalLines(session))
+		}
+	}
+}
+
+func TestRedrawsOfAProgramThatWrapsItsLines(t *testing.T) {
+	t.Parallel()
+
+	// The program prints tagged lines, wrapping them between words and between
+	// wide characters, and a prompt between rules, as Claude Code does. Once
+	// its size changes, it lays them out for the new width, and draws them
+	// anew from the row it takes to be the first one on the screen: it takes
+	// the rows of its last layout but the last as many as the shorter of the
+	// two heights to be in the scrollback, but no more than to leave the last
+	// height-1 rows of its new layout on the screen.
+	text := func(i int) string {
+		switch i % 3 {
+		case 0:
+			return fmt.Sprintf("<%d> 日本語の文章はスペースなしで折り返されるので幅が変わると行の切れ目も変わります </%d>", i, i)
+		case 1:
+			return fmt.Sprintf("<%d> the gateway class for this cluster is installed and its controller reported it as accepted after the rollout </%d>", i, i)
+		}
+		return fmt.Sprintf("<%d> short line </%d>", i, i)
+	}
+	wrap := func(s string, cols int) []string {
+		var rows []string
+		row, width := "", 0
+		// put adds a word, or a wide character, after a space if spaced.
+		put := func(token string, w int, spaced bool) {
+			switch {
+			case spaced && width > 0 && width+1+w <= cols:
+				row += " " + token
+				width += 1 + w
+			case (!spaced || width == 0) && width+w <= cols:
+				row += token
+				width += w
+			default:
+				rows = append(rows, row)
+				row, width = token, w
+			}
+		}
+		for word := range strings.SplitSeq(s, " ") {
+			spaced, ascii := true, ""
+			flush := func() {
+				if ascii != "" {
+					put(ascii, len(ascii), spaced)
+					spaced, ascii = false, ""
+				}
+			}
+			for _, r := range word {
+				if runeWidth(r) != 2 {
+					ascii += string(r)
+					continue
+				}
+				flush()
+				put(string(r), 2, spaced)
+				spaced = false
+			}
+			flush()
+		}
+		return append(rows, row)
+	}
+	layout := func(cols, lines int) []string {
+		var rows []string
+		for i := 1; i <= lines; i++ {
+			rows = append(rows, wrap(text(i), cols)...)
+		}
+		rule := strings.Repeat("─", cols)
+		return append(rows, rule, "> ", rule)
+	}
+	draw := func(rows []string) []byte {
+		return []byte(strings.Join(rows, "\r\n") + "\x1b[A\r\x1b[2C")
+	}
+
+	// The sizes the session gets one after the other, from 80x22 unless the
+	// size says otherwise, with 40 lines unless lines says otherwise: a preview
+	// of a picker, a vertical split, and a preview used while the window of the
+	// agent, which a split made shorter, stays attached. The sizes of a step
+	// come together: the program draws anew for each of them after the last.
+	// The longer the lines are, the further back the program draws from.
+	tests := []struct {
+		name  string
+		size  [2]int
+		lines int
+		steps [][][2]int
+	}{
+		{name: "split to 39 columns, 150 lines", lines: 150, steps: [][][2]int{{{39, 22}}, {{80, 22}}}},
+		{name: "preview 58x12, 150 lines", lines: 150, steps: [][][2]int{{{58, 12}}, {{80, 22}}}},
+		{name: "split to 60 columns of 121x58, 600 lines", size: [2]int{121, 58}, lines: 600, steps: [][][2]int{{{60, 58}}, {{121, 58}}}},
+		{name: "preview 30x8", steps: [][][2]int{{{30, 8}}, {{80, 22}}}},
+		{name: "preview 40x10 of 120x40", size: [2]int{120, 40}, steps: [][][2]int{{{40, 10}}, {{120, 40}}}},
+		{name: "preview 58x12", steps: [][][2]int{{{58, 12}}, {{80, 22}}}},
+		{name: "preview 40x11", steps: [][][2]int{{{40, 11}}, {{80, 22}}}},
+		{name: "preview 50x10", steps: [][][2]int{{{50, 10}}, {{80, 22}}}},
+		{name: "preview 40x15", steps: [][][2]int{{{40, 15}}, {{80, 22}}}},
+		{name: "split to 39 columns", steps: [][][2]int{{{39, 22}}, {{80, 22}}}},
+		{name: "split to 66 columns", steps: [][][2]int{{{66, 22}}, {{80, 22}}}},
+		{name: "split to 58 columns", steps: [][][2]int{{{58, 22}}, {{80, 22}}}},
+		{name: "preview 58x12 used", steps: [][][2]int{{{80, 9}}, {{58, 12}}, {{80, 9}}, {{80, 22}}}},
+		{name: "preview 40x10 used", steps: [][][2]int{{{80, 9}}, {{40, 10}}, {{80, 9}}, {{80, 22}}}},
+		{name: "preview 58x12 used, closed at once", steps: [][][2]int{{{80, 9}}, {{58, 12}}, {{80, 9}, {80, 22}}}},
+		{name: "preview 40x10 used, closed at once", steps: [][][2]int{{{80, 9}}, {{40, 10}}, {{80, 9}, {80, 22}}}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			size, n := tc.size, tc.lines
+			if size == [2]int{} {
+				size = [2]int{80, 22}
+			}
+			if n == 0 {
+				n = 40
+			}
+			session := New(Options{Cols: size[0], Rows: size[1], HistoryLimit: 10000})
+			rows, height := layout(size[0], n), size[1]
+			session.Feed(nil, draw(rows))
+			for _, sizes := range tc.steps {
+				for _, size := range sizes {
+					session.Resize(size[0], size[1])
+				}
+				for _, size := range sizes {
+					cols, h := size[0], size[1]
+					next := layout(cols, n)
+					from := max(min(len(rows)-min(height, h), len(next)-h+1), 0)
+					session.Feed(nil, []byte("\x1b[?2026h\x1b[2J\x1b[H"))
+					session.Feed(nil, draw(next[from:]))
+					session.Feed(nil, []byte("\x1b[?2026l"))
+					rows, height = next, h
+				}
+			}
+			attached := New(Options{Cols: size[0], Rows: size[1], HistoryLimit: 10000})
+			attached.Feed(nil, session.Attach(nil, 0, 0))
+
+			for _, term := range []struct {
+				name string
+				t    *Terminal
+			}{{"session", session}, {"attached terminal", attached}} {
+				lines := logicalLines(term.t)
+				joined := strings.Join(lines, "")
+				for i := 1; i <= n; i++ {
+					for _, tag := range []string{fmt.Sprintf("<%d>", i), fmt.Sprintf("</%d>", i)} {
+						if n := strings.Count(joined, tag); n != 1 {
+							t.Errorf("%s: %s is there %d times, want once: %q", term.name, tag, n, lines)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestRowsPushedOnResizeBeforeALikeRow(t *testing.T) {
+	t.Parallel()
+
+	// The screen gets a row shorter: "- item 1" goes into the history, where
+	// the program takes it to be, and the program draws the screen anew from
+	// "- item 10", which starts with the same text.
+	session := New(Options{Cols: 80, Rows: 5, HistoryLimit: 1000})
+	rule := strings.Repeat("─", 80)
+	box := rule + "\r\n> \r\n" + rule + "\x1b[A\r\x1b[2C"
+	session.Feed(nil, []byte("- item 1\r\n- item 10\r\n"+box))
+	session.Resize(80, 4)
+	session.Feed(nil, []byte("\x1b[?2026h\x1b[2J\x1b[H- item 10\r\n"+box+"\x1b[?2026l"))
+
+	if got, want := historyTexts(session), []string{"- item 1"}; !slices.Equal(got, want) {
+		t.Errorf("history = %q, want %q", got, want)
+	}
+}
+
+func TestView(t *testing.T) {
+	t.Parallel()
+
+	full := New(Options{Cols: 10, Rows: 4, HistoryLimit: 100})
+	full.Feed(nil, []byte("a\r\nbbbbbbbbbb\r\n日本語日本\r\nlast"))
+	// A session whose screen shows nothing below its first rows.
+	top := New(Options{Cols: 10, Rows: 8, HistoryLimit: 100})
+	top.Feed(nil, []byte("one\r\ntwo\r\nthree"))
+	tests := []struct {
+		name       string
+		session    *Terminal
+		cols, rows int
+		want       []string
+		cursor     [2]int
+	}{
+		{name: "smaller", session: full, cols: 6, rows: 2, want: []string{"日本語", "last"}, cursor: [2]int{4, 1}},
+		{name: "a wide character cut", session: full, cols: 5, rows: 3, want: []string{"bbbbb", "日本", "last"}, cursor: [2]int{4, 2}},
+		{name: "larger", session: full, cols: 12, rows: 6, want: []string{"a", "bbbbbbbbbb", "日本語日本", "last", "", ""}, cursor: [2]int{4, 3}},
+		{name: "the rows in use", session: top, cols: 10, rows: 2, want: []string{"two", "three"}, cursor: [2]int{5, 1}},
+	}
+	t.Run("no size", func(t *testing.T) {
+		t.Parallel()
+
+		if got := full.View(nil, 0, 0); len(got) != 0 {
+			t.Errorf("View(nil, 0, 0) = %q, want nothing", got)
+		}
+	})
+	for _, tc := range tests {
+		shows := tc.session
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			// The terminal shows something else, which the view replaces
+			// without scrolling it into the scrollback.
+			tt := New(Options{Cols: tc.cols, Rows: tc.rows, HistoryLimit: 100})
+			tt.Feed(nil, []byte(strings.Repeat("\x1b[7mstale stale\x1b[0m", 4)))
+			history := len(tt.history.lines)
+			tt.Feed(nil, shows.View(nil, tc.cols, tc.rows))
+			if got := screenTexts(tt); !slices.Equal(got, tc.want) {
+				t.Errorf("rows = %q, want %q", got, tc.want)
+			}
+			if got := len(tt.history.lines); got != history {
+				t.Errorf("the history has %d rows, want %d", got, history)
+			}
+			if got := [2]int{tt.x, tt.y}; got != tc.cursor {
+				t.Errorf("cursor = %v, want %v", got, tc.cursor)
 			}
 		})
 	}

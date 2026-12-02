@@ -241,6 +241,8 @@ type Terminal struct {
 	pixelWidth, pixelHeight int
 	// history holds the lines that went off the top of the main screen.
 	history history
+	// resized follows the rows of the history that resizes pushed there.
+	resized resized
 
 	reply func([]byte)
 	name  string
@@ -300,6 +302,7 @@ func (t *Terminal) reset() {
 	t.modes = defaultModes()
 	t.title = ""
 	t.last = 0
+	t.resized = resized{}
 }
 
 func defaultTabs(cols int) []bool {
@@ -672,6 +675,7 @@ func (t *Terminal) Resize(cols, rows int) {
 	if cols == t.cols && rows == t.rows {
 		return
 	}
+	t.armResize()
 	pendingWrap := t.reflowMain(cols, rows)
 
 	s := &t.screens[1]

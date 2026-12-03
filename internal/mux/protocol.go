@@ -48,6 +48,9 @@ const (
 	opInfo    = "info"
 	opCapture = "capture"
 	opKill    = "kill"
+	// opSend types a message into the session. A server older than it
+	// answers that it does not know the request.
+	opSend = "send"
 )
 
 // request is the first message a client sends on a connection.
@@ -60,6 +63,10 @@ type request struct {
 	Size   winsize   `json:"size"`
 	Colors [2]string `json:"colors"`
 	Cursor [2]int    `json:"cursor"`
+	// Text is the message a send request types into the session, and Submit
+	// tells to press Enter once the program has shown it.
+	Text   string `json:"text,omitempty"`
+	Submit bool   `json:"submit,omitempty"`
 }
 
 // winsize is the size of a terminal.

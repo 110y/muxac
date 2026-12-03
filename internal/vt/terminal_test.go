@@ -52,6 +52,29 @@ func TestPrintAndText(t *testing.T) {
 	}
 }
 
+func TestBracketedPaste(t *testing.T) {
+	t.Parallel()
+
+	tt := newTestTerminal(10, 3)
+	if tt.BracketedPaste() {
+		t.Error("BracketedPaste = true before the program set it")
+	}
+	// The mode is set as the program sets it, here split across feeds.
+	tt.feed("\x1b[?20")
+	tt.feed("04h")
+	if !tt.BracketedPaste() {
+		t.Error("BracketedPaste = false once the program set it")
+	}
+	tt.feed("\x1b[?2004l")
+	if tt.BracketedPaste() {
+		t.Error("BracketedPaste = true once the program reset it")
+	}
+	tt.feed("\x1b[?2004h\x1bc")
+	if tt.BracketedPaste() {
+		t.Error("BracketedPaste = true once the program reset the terminal")
+	}
+}
+
 func TestAutowrapAndPendingWrap(t *testing.T) {
 	t.Parallel()
 

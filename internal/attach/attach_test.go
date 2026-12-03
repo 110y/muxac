@@ -31,6 +31,18 @@ func (f *fakeMux) NewSession(_ context.Context, _, _ string, _ []string, _ strin
 	return nil
 }
 
+func (f *fakeMux) NewDetachedSession(_ context.Context, _, _ string, _ []string, _ string) error {
+	return nil
+}
+
+func (f *fakeMux) SendMessage(_ context.Context, _, _ string, _ bool) error {
+	return nil
+}
+
+func (f *fakeMux) LockMessages(_ context.Context, _ string) (func() error, error) {
+	return func() error { return nil }, nil
+}
+
 func (f *fakeMux) ListSessionNames(_ context.Context) ([]string, error) {
 	var names []string
 	for name := range f.sessions {

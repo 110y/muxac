@@ -24,7 +24,9 @@ VALUES (?, ?, ?, ?, 0)
 ON CONFLICT (name, path) DO UPDATE SET
     status = excluded.status,
     updated_at = excluded.updated_at,
-    program_status = excluded.program_status;
+    program_status = excluded.program_status,
+    agent_session_id = '',
+    agent_tool = '';
 
 -- name: EnsureSession :exec
 INSERT INTO sessions (name, path, status, updated_at)

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/signal"
@@ -98,9 +99,15 @@ func program(name string) (code int) {
 	}()
 
 	switch name {
-	case "echo":
+	case "echo", "paste":
 		// Tells its environment and working directory, then echoes what it
-		// reads, until it reads q.
+		// reads, until it reads q. As paste, it sets bracketed paste mode
+		// first, as coding agents do.
+		if name == "paste" {
+			if _, err := os.Stdout.WriteString("\x1b[?2004h"); err != nil {
+				return 101
+			}
+		}
 		wd, err := os.Getwd()
 		if err != nil {
 			return 101
@@ -149,8 +156,60 @@ func program(name string) (code int) {
 		return 0
 	case "redraw":
 		return redraw()
+	case "late":
+		return late()
 	}
 	return 107
+}
+
+// late plays a coding agent that takes a moment to show what was pasted into
+// it: it sets bracketed paste mode, and shows each chunk of input it reads
+// 300ms later, but for an Enter, of which it tells whether it came only once
+// what was read before it was shown.
+func late() int {
+	if _, err := os.Stdout.WriteString("\x1b[?2004hready\r\n"); err != nil {
+		return 111
+	}
+	type chunk struct {
+		b  []byte
+		at time.Time
+	}
+	chunks := make(chan chunk, 16)
+	// readErr is the error reading ended with, set before chunks is closed.
+	var readErr error
+	go func() {
+		defer close(chunks)
+		for {
+			buf := make([]byte, 256)
+			n, err := os.Stdin.Read(buf)
+			if n > 0 {
+				chunks <- chunk{b: buf[:n], at: time.Now()}
+			}
+			if err != nil {
+				readErr = err
+				return
+			}
+		}
+	}()
+	var shown time.Time
+	for c := range chunks {
+		var err error
+		if string(c.b) == "\r" {
+			_, err = fmt.Fprintf(os.Stdout, "enter, after what came before was shown:%t\r\n", !shown.IsZero() && c.at.After(shown))
+		} else {
+			time.Sleep(300 * time.Millisecond)
+			_, err = fmt.Fprintf(os.Stdout, "in:%q\r\n", c.b)
+			shown = time.Now()
+		}
+		if err != nil {
+			return 112
+		}
+	}
+	// Reading fails once the session ends, hanging up the terminal.
+	if errors.Is(readErr, syscall.EIO) || errors.Is(readErr, io.EOF) {
+		return 0
+	}
+	return 113
 }
 
 // redraw plays a program that prints 40 tagged lines and a prompt between
@@ -243,20 +302,15 @@ func watch(ctx context.Context, s Session) {
 	}
 }
 
-// newDetachedSession creates a session that runs command, with env added to
-// the environment of the test, without attaching a terminal to it.
+// newDetachedSession creates a session that runs command in the working
+// directory of the test, with env added to its environment, without
+// attaching a terminal to it.
 func (c *Client) newDetachedSession(ctx context.Context, sessionName string, env []string, command string) error {
 	dir, err := os.Getwd()
 	if err != nil {
 		return err
 	}
-	return c.startServer(ctx, config{
-		Name:    sessionName,
-		Dir:     dir,
-		Env:     sessionEnv(sessionName, env),
-		Command: command,
-		Size:    winsize{Cols: defaultCols, Rows: defaultRows},
-	}, nil)
+	return c.NewDetachedSession(ctx, sessionName, dir, env, command)
 }
 
 // captureScreen returns what the session's screen shows, as text: every

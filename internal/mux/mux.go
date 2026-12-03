@@ -34,6 +34,9 @@ type Runner interface {
 	HasSession(ctx context.Context, sessionName string) bool
 	AttachSession(ctx context.Context, sessionName string) error
 	NewSession(ctx context.Context, sessionName, dir string, env []string, command string) error
+	NewDetachedSession(ctx context.Context, sessionName, dir string, env []string, command string) error
+	SendMessage(ctx context.Context, sessionName, text string, submit bool) error
+	LockMessages(ctx context.Context, sessionName string) (func() error, error)
 	ListSessionNames(ctx context.Context) ([]string, error)
 	KillSession(ctx context.Context, sessionName string) error
 }
@@ -162,6 +165,20 @@ func (c *Client) ListSessionNames(ctx context.Context) ([]string, error) {
 	}
 	slices.Sort(names)
 	return names, nil
+}
+
+// NewDetachedSession creates a session that runs command in dir, with env
+// added to muxac's environment, without attaching a terminal to it, as tmux
+// new-session -d does: it returns once the session runs. The session has the
+// default size until a terminal attaches to it.
+func (c *Client) NewDetachedSession(ctx context.Context, sessionName, dir string, env []string, command string) error {
+	return c.startServer(ctx, config{
+		Name:    sessionName,
+		Dir:     dir,
+		Env:     sessionEnv(sessionName, env),
+		Command: command,
+		Size:    winsize{Cols: defaultCols, Rows: defaultRows},
+	}, nil)
 }
 
 // KillSession ends the session, hanging up its command's terminal. Once it

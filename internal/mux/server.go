@@ -239,10 +239,15 @@ type server struct {
 	// killed is closed when a client asks to kill the session.
 	killed   chan struct{}
 	killOnce sync.Once
+	// sending is held while a message is typed into the session, so that two
+	// messages never mix.
+	sending sync.Mutex
 
 	mu   sync.Mutex
 	term *vt.Terminal
 	size winsize
+	// outputAt is when the command last wrote output.
+	outputAt time.Time
 	// clients are the attached clients, the one used last, whose terminal
 	// size the session follows, last.
 	clients []*client
@@ -356,10 +361,12 @@ func start(r io.Reader, rep *reporter) (*server, error) {
 		killed:     make(chan struct{}),
 		size:       cfg.Size,
 	}
+	// A reply to a query of the program is input for it, dropped as typed keys
+	// are if the program does not read its input.
 	s.term = vt.New(vt.Options{
 		Cols:         cfg.Size.Cols,
 		Rows:         cfg.Size.Rows,
-		Reply:        s.input.push,
+		Reply:        func(b []byte) { s.input.push(b) },
 		Name:         "muxac " + version.Version,
 		HistoryLimit: cfg.HistoryLimit,
 	})
@@ -407,6 +414,13 @@ func (s *server) listen(dir string) (err error) {
 	if err := os.Remove(s.path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	lock, err := os.OpenFile(sendLockPath(s.path), os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := lock.Close(); err != nil {
+		return err
+	}
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: s.path, Net: "unix"})
 	if err != nil {
 		return err
@@ -420,8 +434,9 @@ func (s *server) listen(dir string) (err error) {
 	return nil
 }
 
-// removeSocket stops listening and removes the session's socket, if it is
-// still the server's own, so that clients no longer find the session.
+// removeSocket stops listening and removes the session's socket, with the file
+// whose lock the senders of messages take, if it is still the server's own, so
+// that clients no longer find the session.
 func (s *server) removeSocket() error {
 	unlock, err := lockDir(filepath.Dir(s.path))
 	if err != nil {
@@ -435,6 +450,9 @@ func (s *server) removeSocket() error {
 	case err != nil:
 	case os.SameFile(fi, s.socket):
 		err = os.Remove(s.path)
+		if rmErr := os.Remove(sendLockPath(s.path)); !errors.Is(rmErr, os.ErrNotExist) {
+			err = errors.Join(err, rmErr)
+		}
 	}
 	return errors.Join(err, unlock(), s.ln.Close())
 }
@@ -582,6 +600,7 @@ func (s *server) readOutput() error {
 		n, err := s.ptmx.Read(buf)
 		if n > 0 {
 			s.mu.Lock()
+			s.outputAt = time.Now()
 			mark := s.term.Mark()
 			out = s.term.Feed(out[:0], buf[:n])
 			if len(out) > 0 {
@@ -688,6 +707,12 @@ func (s *server) handle(conn net.Conn) {
 		s.end()
 		s.respond(conn, response{Name: s.cfg.Name})
 		s.killOnce.Do(func() { close(s.killed) })
+	case opSend:
+		if err := s.send(req.Text, req.Submit); err != nil {
+			s.respond(conn, response{Error: err.Error()})
+			return
+		}
+		s.respond(conn, response{Name: s.cfg.Name})
 	case opAttach:
 		s.mu.Lock()
 		if s.closing {

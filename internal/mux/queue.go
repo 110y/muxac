@@ -129,16 +129,16 @@ func newInbox() *inbox {
 }
 
 // push queues b, unless too much input is pending already, as when the
-// program does not read its input.
-func (in *inbox) push(b []byte) {
+// program does not read its input, and reports whether it did.
+func (in *inbox) push(b []byte) bool {
 	if len(b) == 0 {
-		return
+		return true
 	}
 	in.mu.Lock()
 	defer in.mu.Unlock()
 
 	if in.pending+len(b) > maxPendingInput {
-		return
+		return false
 	}
 	in.chunks = append(in.chunks, append([]byte(nil), b...))
 	in.pending += len(b)
@@ -146,6 +146,7 @@ func (in *inbox) push(b []byte) {
 	case in.wake <- struct{}{}:
 	default:
 	}
+	return true
 }
 
 // run writes the queued input to w until writing fails, and returns the

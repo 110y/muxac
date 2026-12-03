@@ -15,13 +15,16 @@ import (
 
 // Run executes the new command. It creates a new session identified by
 // (name, workDir), which runs command in workDir, and attaches the terminal
-// to it. Returns an error if a session with the same identity already exists.
+// to it, unless detach is set: it then returns once the session runs, as
+// `muxac new --detach` does for a script or an agent that starts sessions
+// without a terminal to attach. Returns an error if a session with the same
+// identity already exists.
 //
 // exe is the path of the muxac executable. The session runs the command
 // through `muxac wrap`, which puts it on a pseudo-terminal of its own so that
 // muxac can receive the status the agent reports through escape sequences
 // (see package wrap).
-func Run(ctx context.Context, runner mux.Runner, queries *sqlc.Queries, exe, name, workDir, command string, env []string) error {
+func Run(ctx context.Context, runner mux.Runner, queries *sqlc.Queries, exe, name, workDir, command string, env []string, detach bool) error {
 	sessionName := pathkey.SessionName(name, workDir)
 
 	if runner.HasSession(ctx, sessionName) {
@@ -39,7 +42,11 @@ func Run(ctx context.Context, runner mux.Runner, queries *sqlc.Queries, exe, nam
 
 	env = append(env, agent.EnvSessionName+"="+name)
 
-	return runner.NewSession(ctx, sessionName, workDir, env, wrapCommand(exe, name, workDir, command))
+	command = wrapCommand(exe, name, workDir, command)
+	if detach {
+		return runner.NewDetachedSession(ctx, sessionName, workDir, env, command)
+	}
+	return runner.NewSession(ctx, sessionName, workDir, env, command)
 }
 
 // wrapCommand returns the shell command the session runs: command, stripped
@@ -67,15 +74,19 @@ func shellQuote(s string) string {
 
 // inheritedAgentSessionEnvVars are variables that Claude Code sets for its own
 // process and passes down to its children. When muxac is run from inside a
-// Claude Code session, the session it creates inherits them from muxac's own
-// environment. A freshly launched Claude Code then sees CLAUDECODE /
-// CLAUDE_CODE_SESSION_ID already set, treats itself as a nested,
-// already-identified session, and stops persisting its transcript to
-// ~/.claude/projects/<dir>/<session-id>.jsonl, so the session cannot be resumed.
+// Claude Code session, as an agent starting sessions with `muxac new --detach`
+// does, the session it creates inherits them from muxac's own environment. A
+// freshly launched Claude Code then sees CLAUDECODE / CLAUDE_CODE_SESSION_ID
+// already set, treats itself as a nested, already-identified session, and
+// stops persisting its transcript to
+// ~/.claude/projects/<dir>/<session-id>.jsonl, so the session cannot be
+// resumed. Newer versions mark their children with CLAUDE_CODE_CHILD_SESSION,
+// and turn transcript saving off when they find that marker inherited.
 var inheritedAgentSessionEnvVars = []string{
 	"CLAUDE_CODE_SESSION_ID",
 	"CLAUDECODE",
 	"CLAUDE_PROJECT_DIR",
+	"CLAUDE_CODE_CHILD_SESSION",
 }
 
 // stripInheritedAgentSessionEnv wraps command so that it runs with the inherited

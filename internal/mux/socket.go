@@ -75,6 +75,14 @@ func socketPath(dir, name string) string {
 	return filepath.Join(dir, hex.EncodeToString(sum[:16]))
 }
 
+// sendLockPath returns the path of the file next to the socket of a session at
+// socket whose lock the senders of messages to the session take, so that they
+// send them one at a time (see Client.LockMessages). The server of the session
+// makes the file as it starts, and removes it with the socket.
+func sendLockPath(socket string) string {
+	return socket + ".send"
+}
+
 // lockDir takes the lock of the socket directory dir, and returns the
 // function that releases it.
 func lockDir(dir string) (func() error, error) {

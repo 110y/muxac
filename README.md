@@ -4,11 +4,12 @@
 
 ## Overview
 
-`muxac` provides four primitive features to manage sessions of Agentic Coding tools:
+`muxac` provides five primitive features to manage sessions of Agentic Coding tools:
 
 - `muxac new`: Creating a new session
 - `muxac list`: Listing all sessions with their status
 - `muxac attach`: Attaching to an existing session
+- `muxac send`: Sending a message to the agent of an existing session
 - `muxac remove`: Removing an existing session
 
 Using these primitives, you can also build your own tools like a dashboard or UI on top of `muxac`.
@@ -36,6 +37,16 @@ DIRECTORY               NAME     STATUS   UPDATED
 
 # Attach to an existing session for the current directory.
 $ muxac attach
+
+# Create a session without attaching to it, such as from a script or from an agent in another session.
+$ muxac new --detach --name task --dir /path/to/workspace claude
+
+# Send a message to the agent of a session, as if you pasted it there and pressed Enter.
+# It waits for the agent to be ready for the message, and fails if the agent waits for an answer, such as a permission.
+$ muxac send --name task --dir /path/to/workspace "Fix the failing tests"
+
+# Read a long or multi-line message from the standard input.
+$ muxac send --name task --dir /path/to/workspace - < prompt.md
 ```
 
 | Status | Description |
@@ -205,7 +216,7 @@ Add the following hook configuration to your Gemini CLI settings file (e.g. `~/.
 Creates a new session and launches the specified agentic coding tool.
 
 ```bash
-$ muxac new [--name <name>] [--dir <path>] [--env KEY=VALUE ...] <command>
+$ muxac new [--name <name>] [--dir <path>] [--env KEY=VALUE ...] [--detach] <command>
 ```
 
 | Flag | Description |
@@ -213,8 +224,11 @@ $ muxac new [--name <name>] [--dir <path>] [--env KEY=VALUE ...] <command>
 | `--name <name>` | Session name (default: `default`) |
 | `--dir <path>` | Working directory (default: current directory) |
 | `--env KEY=VALUE` | Environment variables to pass to the session (can be specified multiple times) |
+| `--detach`, `-d` | Create the session without attaching to it. It needs no terminal, so a script or an agent in another session can create sessions |
 
 Detach from the session by pressing `Ctrl+b d` (press `Ctrl+b Ctrl+b` to send `Ctrl+b` itself to the session). `MUXAC_PREFIX` sets another prefix key than `Ctrl+b`.
+
+A session created with `--detach` has a size of 80x24 until a terminal attaches to it.
 
 ### `muxac list`
 
@@ -248,6 +262,28 @@ $ muxac attach [--name <name>] [--dir <path>]
 |------|-------------|
 | `--name <name>` | Session name (default: `default`) |
 | `--dir <path>` | Working directory (default: current directory) |
+
+### `muxac send`
+
+Sends a message to the agent of an existing session, as if it were pasted into the session and submitted with Enter.
+
+```bash
+$ muxac send [--name <name>] [--dir <path>] [--timeout <duration>] [--no-submit] [--force] [--] <message | ->
+```
+
+| Flag | Description |
+|------|-------------|
+| `--name <name>` | Session name (default: `default`) |
+| `--dir <path>` | Working directory (default: current directory) |
+| `--timeout <duration>` | How long to wait for the agent to be ready, and for the messages sent to it before to be taken, such as `30s` or `5m`; `0` waits as long as it takes (default: `1m`) |
+| `--no-submit` | Type the message without submitting it |
+| `--force` | Send the message right away, whatever the status of the agent, without checking that it takes it: for a program that never reports its status. The message is typed into whatever the program shows, such as a dialog |
+
+The message is read from the standard input if it is `-`. It may hold newlines and tabs, but no other control characters, so that it can never act on the agent as keys would. It is pasted if the agent asked for pasted text to be told apart from typed keys (bracketed paste mode), as coding agents do, so that its newlines do not submit it line by line, and Enter is pressed once the agent has shown it.
+
+`muxac send` waits for the agent to be ready for the message: to have reported its status since the session started, and to have been idle for a second. A message typed into an agent that is starting can be lost, and one typed into an agent that waits for an answer, such as whether to allow a tool or to trust the directory, would answer it. It then waits for the agent to start working on the message, unless the message is a command starting with `/`, and fails if the agent does not. Messages to a session are sent one at a time.
+
+If a terminal is attached to the session, the message is added to whatever is typed in the prompt already.
 
 ### `muxac remove`
 

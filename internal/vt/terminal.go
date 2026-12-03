@@ -318,6 +318,13 @@ func (t *Terminal) Size() (cols, rows int) {
 	return t.cols, t.rows
 }
 
+// BracketedPaste reports whether the program set bracketed paste mode (DECSET
+// 2004): it then takes the text between ESC [ 200 ~ and ESC [ 201 ~ as
+// pasted, rather than as typed keys.
+func (t *Terminal) BracketedPaste() bool {
+	return t.modes.bracketedPaste
+}
+
 // SetColors sets the default foreground and background colors of the
 // attached terminal, as it reports them to OSC 10 and 11 queries (for example
 // "rgb:1e1e/1e1e/2e2e"), so that the program's queries can be answered. An

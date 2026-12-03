@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/110y/muxac/internal/agent"
 	"github.com/110y/muxac/internal/attach"
@@ -26,6 +27,7 @@ import (
 	"github.com/110y/muxac/internal/mux"
 	"github.com/110y/muxac/internal/newcmd"
 	"github.com/110y/muxac/internal/remove"
+	"github.com/110y/muxac/internal/send"
 	"github.com/110y/muxac/internal/status"
 	"github.com/110y/muxac/internal/version"
 	"github.com/110y/muxac/internal/wrap"
@@ -118,12 +120,15 @@ func run() error {
 		var dir string
 		var env []string
 		var command string
+		detach := false
 		args := os.Args[2:]
 		for i := 0; i < len(args); i++ {
 			switch args[i] {
 			case "--help", "-h":
 				usageNew()
 				return nil
+			case "--detach", "-d":
+				detach = true
 			case "--name":
 				if i+1 >= len(args) {
 					return fmt.Errorf("--name requires an argument")
@@ -180,7 +185,7 @@ func run() error {
 		if err != nil {
 			return err
 		}
-		return lostServerExit(newcmd.Run(ctx, runner, queries, exe, name, workDir, command, env))
+		return lostServerExit(newcmd.Run(ctx, runner, queries, exe, name, workDir, command, env, detach))
 
 	case "attach":
 		name := "default"
@@ -265,6 +270,86 @@ func run() error {
 			}
 		}
 		return remove.Run(ctx, runner, queries, name, workDir)
+
+	case "send":
+		name := "default"
+		var dir string
+		var message string
+		haveMessage := false
+		opts := send.Options{Timeout: time.Minute}
+		args := os.Args[2:]
+	parseSendArgs:
+		for i := 0; i < len(args); i++ {
+			switch args[i] {
+			case "--help", "-h":
+				usageSend()
+				return nil
+			case "--name":
+				if i+1 >= len(args) {
+					return fmt.Errorf("--name requires an argument")
+				}
+				name = args[i+1]
+				i++
+			case "--dir":
+				if i+1 >= len(args) {
+					return fmt.Errorf("--dir requires an argument")
+				}
+				dir = args[i+1]
+				i++
+			case "--timeout":
+				if i+1 >= len(args) {
+					return fmt.Errorf("--timeout requires a duration argument")
+				}
+				d, err := time.ParseDuration(args[i+1])
+				if err != nil || d < 0 {
+					return fmt.Errorf("--timeout %q: want a duration, such as 30s or 5m", args[i+1])
+				}
+				opts.Timeout = d
+				i++
+			case "--no-submit":
+				opts.NoSubmit = true
+			case "--force":
+				opts.Force = true
+			case "--":
+				if haveMessage || len(args[i+1:]) != 1 {
+					return fmt.Errorf("send takes a single message argument")
+				}
+				message, haveMessage = args[i+1], true
+				break parseSendArgs
+			default:
+				if strings.HasPrefix(args[i], "-") && args[i] != "-" {
+					return fmt.Errorf("unknown option: %s", args[i])
+				}
+				if haveMessage {
+					return fmt.Errorf("unexpected argument: %s", args[i])
+				}
+				message, haveMessage = args[i], true
+			}
+		}
+		if !haveMessage {
+			usageSend()
+			return fmt.Errorf("send requires a message argument")
+		}
+		if message == "-" {
+			b, err := io.ReadAll(os.Stdin)
+			if err != nil {
+				return fmt.Errorf("read the message: %w", err)
+			}
+			message = string(b)
+		}
+		var workDir string
+		if dir != "" {
+			workDir, err = filepath.Abs(dir)
+			if err != nil {
+				return err
+			}
+		} else {
+			workDir, err = os.Getwd()
+			if err != nil {
+				return err
+			}
+		}
+		return send.Run(ctx, runner, queries, name, workDir, message, opts)
 
 	case "list":
 		var opts list.Options
@@ -457,12 +542,13 @@ func usage() {
 	fmt.Fprintln(os.Stderr, `Usage: muxac <command>
 
 Commands:
-  new [--name <name>] [--dir <path>] [--env KEY=VALUE ...] <command>  Create a new session
-  attach [--name <name>] [--dir <path>]                               Attach to an existing session
-  remove [--name <name>] [--dir <path>]                               Remove an existing session
-  list [--no-header] [--json]                                         List all muxac sessions with their status
-  hook                                                                Update status based on coding agent hook event (reads JSON from stdin)
-  version                                                             Show version information
+  new [--name <name>] [--dir <path>] [--env KEY=VALUE ...] [--detach] <command>  Create a new session
+  attach [--name <name>] [--dir <path>]                                          Attach to an existing session
+  send [--name <name>] [--dir <path>] [options] <message>                        Send a message to the agent of a session
+  remove [--name <name>] [--dir <path>]                                          Remove an existing session
+  list [--no-header] [--json]                                                    List all muxac sessions with their status
+  hook                                                                           Update status based on coding agent hook event (reads JSON from stdin)
+  version                                                                        Show version information
 
 Detach from an attached session by pressing Ctrl+b d.
 
@@ -482,7 +568,38 @@ Options:
   --name <name>         Session name (default: "default")
   --dir <path>          Working directory (default: current directory)
   --env KEY=VALUE       Set environment variable (can be specified multiple times)
+  --detach, -d          Create the session without attaching to it, as from a
+                        script or an agent; it needs no terminal
   --help, -h            Show this help message`)
+}
+
+func usageSend() {
+	fmt.Fprintln(os.Stderr, `Usage: muxac send [options] [--] <message>
+
+Send a message to the agent of a session, as if it were pasted into the
+session and submitted with Enter. The message is read from the standard input
+if it is "-". It may hold newlines and tabs, but no other control characters.
+
+The message is sent once the agent is ready for it: once it has reported its
+status since the session started, and has been idle for a second. send then
+waits for the agent to start working on the message, unless the message is a
+command, starting with "/". It fails if the agent is not ready in time, as
+when it waits for an answer such as whether to allow a tool, or if it does not
+take the message. Messages to a session are sent one at a time.
+
+Options:
+  --name <name>          Session name (default: "default")
+  --dir <path>           Working directory (default: current directory)
+  --timeout <duration>   How long to wait for the agent to be ready, and for
+                         the messages sent to it before to be taken, such as
+                         30s or 5m; 0 waits as long as it takes (default: 1m)
+  --no-submit            Type the message without submitting it
+  --force                Send the message right away, whatever the status of
+                         the agent, without checking that it takes it: for a
+                         program that never reports its status. The message
+                         is typed into whatever the program shows, such as a
+                         dialog
+  --help, -h             Show this help message`)
 }
 
 func usageAttach() {

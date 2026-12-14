@@ -5,8 +5,8 @@ go 1.27.4
 require (
 	github.com/clipperhouse/displaywidth v0.11.0
 	github.com/creack/pty v1.1.24
-	golang.org/x/sys v0.50.0
-	golang.org/x/term v0.47.0
+	golang.org/x/sys v0.51.0
+	golang.org/x/term v0.49.0
 	modernc.org/sqlite v1.62.0
 )
 
